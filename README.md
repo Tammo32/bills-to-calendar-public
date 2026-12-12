@@ -127,7 +127,7 @@ The registry only boosts confidence. It's never required: an unknown sender with
 - `eventId` can be sent as `<eventId>@<YYYY-MM-DD>` (the due date a notification was showing). Snoozing is then anchored to that date, so pressing the same notification button twice only moves the bill once.
 - Responses look like `{ "ok": true, ... }` or `{ "ok": false, "error": "unauthorised" | "event_not_found" | "bad_json" | "unknown_action" | ... }`.
 
-The Home Assistant side (calendar view, notifications and action buttons) isn't included in this repo.
+The Home Assistant side is in [`home-assistant/`](home-assistant/): a ready-made package with the bills sensor, morning due/overdue notifications, and the **Mark paid** / **Snooze** buttons wired to this endpoint.
 
 ## Functions you can run from the editor
 

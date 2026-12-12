@@ -1,0 +1,328 @@
+# BillsToCalendar: Home Assistant side
+# =====================================================================
+# A Home Assistant "package": one file holding the sensor, the two REST
+# commands and the two automations. Setup is in home-assistant/README.md.
+#
+# Replace these before use:
+#   calendar.bills                Your bills calendar, added to HA through the
+#                                 Google Calendar integration
+#   notify.mobile_app_your_phone  Your phone's notify service (HA Companion app)
+#   /lovelace/0                   The dashboard path the "View bills" button opens
+# The endpoint URL and the token live in secrets.yaml (see secrets.example.yaml).
+# =====================================================================
+
+template:
+  # Reads the bills calendar every hour (and right after a Mark paid / Snooze),
+  # parses each event's BILLSMETA block, and exposes the result as attributes.
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      # Hourly is plenty: the Apps Script trigger is hourly too.
+      - trigger: time_pattern
+        hours: "/1"
+      # Fired by the action handler right after a mark-paid/snooze POST, so the
+      # dashboard reflects the change without waiting for the next hour.
+      - trigger: event
+        event_type: bills_refresh
+    actions:
+      - action: calendar.get_events
+        target:
+          entity_id: calendar.bills
+        data:
+          start_date_time: "{{ (today_at('00:00') - timedelta(days=30)).strftime('%Y-%m-%d %H:%M:%S') }}"
+          duration:
+            days: 120
+        response_variable: cal
+      - variables:
+          parsed: >
+            {%- set evs = cal['calendar.bills'].events | default([], true) -%}
+            {%- set ns = namespace(out=[]) -%}
+            {%- for e in evs -%}
+              {%- set d = e.description | default('', true) -%}
+              {%- if '--- BILLSMETA v1 ---' in d -%}
+                {%- set block = d.split('--- BILLSMETA v1 ---')[1].split('--- END BILLSMETA ---')[0] -%}
+                {%- set m = namespace(kv={}) -%}
+                {%- for line in block.split('\n') -%}
+                  {%- if '=' in line -%}
+                    {%- set k = line.split('=')[0] | trim -%}
+                    {%- set v = line.split('=')[1:] | join('=') | trim -%}
+                    {%- set m.kv = m.kv | combine({k: v}) -%}
+                  {%- endif -%}
+                {%- endfor -%}
+                {%- set due = m.kv.get('due', '') -%}
+                {%- if due | length == 10 -%}
+                  {%- set days = (strptime(due, '%Y-%m-%d').date() - now().date()).days -%}
+                  {%- set st = m.kv.get('state', 'unpaid') -%}
+                  {%- set amt_raw = m.kv.get('amount', '') -%}
+                  {%- set ns.out = ns.out + [{
+                        'biller':     m.kv.get('biller', 'Bill'),
+                        'ref':        m.kv.get('ref', ''),
+                        'amount':     amt_raw | float(0),
+                        'has_amount': amt_raw | length > 0,
+                        'due':        due,
+                        'days':       days,
+                        'month':      strptime(due, '%Y-%m-%d').strftime('%B %Y'),
+                        'paid':       st == 'paid',
+                        'paid_on':    m.kv.get('paidon', ''),
+                        'info':       m.kv.get('dd', '0') == '1',
+                        'evid':       m.kv.get('evid', ''),
+                        'thread':     m.kv.get('threadid', ''),
+                        'source':     m.kv.get('source', 'gmail'),
+                        'status':     'paid'     if st == 'paid'
+                                 else 'overdue'  if days < 0
+                                 else 'due_soon' if days <= 3
+                                 else 'upcoming'
+                      }] -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {{ ns.out | sort(attribute='due') }}
+          # "Actionable" is the set the notifier may ever speak about:
+          # unpaid and not informational.
+          actionable: >
+            {{ parsed | rejectattr('paid') | rejectattr('info') | list }}
+    sensor:
+      - name: "Bills Tracker"
+        unique_id: bills_tracker_v1
+        icon: >
+          {% set a = actionable %}
+          {% if a | selectattr('status','eq','overdue') | list | count > 0 %}mdi:alert-circle
+          {% elif a | selectattr('status','eq','due_soon') | list | count > 0 %}mdi:clock-alert
+          {% else %}mdi:cash-check{% endif %}
+        # State is the count of bills that actually want attention (due within
+        # 7 days or overdue), so a dashboard section can gate on a number.
+        state: >
+          {{ actionable | selectattr('days', 'le', 7) | list | count }}
+        unit_of_measurement: "bills"
+        state_class: measurement
+        attributes:
+          bills: "{{ parsed }}"
+          unpaid: "{{ actionable }}"
+          overdue: "{{ actionable | selectattr('status','eq','overdue') | list }}"
+          due_soon: "{{ actionable | selectattr('status','eq','due_soon') | list }}"
+          upcoming: "{{ actionable | selectattr('status','eq','upcoming') | list }}"
+          informational: "{{ parsed | selectattr('info') | rejectattr('paid') | list }}"
+          recently_paid: >
+            {{ parsed | selectattr('paid') | selectattr('days','ge',-30) | list }}
+          overdue_count: "{{ actionable | selectattr('status','eq','overdue') | list | count }}"
+          due_soon_count: "{{ actionable | selectattr('status','eq','due_soon') | list | count }}"
+          total_outstanding: >
+            {{ actionable | map(attribute='amount') | sum | round(2) }}
+          next_due_days: >
+            {{ (actionable | map(attribute='days') | list | min)
+               if actionable | count > 0 else 999 }}
+          months: >
+            {{ parsed | rejectattr('paid') | selectattr('days','ge',0)
+                      | map(attribute='month') | unique | list }}
+          last_refreshed: "{{ now().isoformat() }}"
+
+# Write-back to the Apps Script web app. The URL and the JSON payloads
+# (which contain the shared token) live only in secrets.yaml.
+rest_command:
+  bills_mark_paid:
+    url: !secret bills_endpoint
+    method: POST
+    content_type: "application/json"
+    payload: !secret bills_mark_paid_payload
+    timeout: 30
+    verify_ssl: true
+  bills_snooze:
+    url: !secret bills_endpoint
+    method: POST
+    content_type: "application/json"
+    payload: !secret bills_snooze_payload
+    timeout: 30
+    verify_ssl: true
+
+automation:
+  - id: bills_daily_evaluation
+    alias: "Bills - Daily Due Date Evaluation"
+    description: >-
+      Reads sensor.bills_tracker each morning and notifies your phone by tier:
+      due in 3 days and tomorrow (quiet), due today (high), overdue (persistent,
+      daily until paid). One automation for all bills; no per-bill scheduling, so
+      nothing to cancel when a bill is paid early, snoozed or deleted.
+      Informational bills (direct debits, or '~'-prefixed manual entries) are
+      excluded from every tier.
+    mode: single
+    triggers:
+      - trigger: time
+        at: "07:40:00"
+        id: daily
+        # Off the hour and off :30 so it doesn't land in a scheduling pile-up.
+      - trigger: event
+        event_type: bills_evaluate_now
+        id: manual
+        # Fire this event to force a re-evaluation without waiting for tomorrow.
+    conditions:
+      # Don't fire a tier on a sensor that hasn't populated yet after a restart.
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: sensor.bills_tracker
+            state: ["unknown", "unavailable"]
+    actions:
+      # The notifier only ever sees unpaid, non-informational bills. 'due' is
+      # days 0-3 only: overdue bills (negative days) have their own tier.
+      - variables:
+          due: >-
+            {{ state_attr('sensor.bills_tracker','unpaid') | default([], true)
+               | selectattr('days','ge',0) | selectattr('days','le',3) | list }}
+          overdue: "{{ state_attr('sensor.bills_tracker','overdue') | default([], true) }}"
+      - if:
+          - condition: template
+            value_template: "{{ due | count == 0 and overdue | count == 0 }}"
+        then:
+          - stop: "Nothing due within 3 days and nothing overdue - stay quiet."
+      # Overdue: persistent, repeats daily until the bill is marked paid. Same
+      # tag per bill, so tomorrow's notification replaces today's.
+      - repeat:
+          for_each: "{{ overdue }}"
+          sequence:
+            - action: notify.mobile_app_your_phone
+              data:
+                title: "Overdue: {{ repeat.item.biller }}"
+                message: >-
+                  {{ repeat.item.biller }}{{ ' - ' ~ repeat.item.ref if repeat.item.ref else '' }}
+                  {{ '$' ~ '%.2f' | format(repeat.item.amount) if repeat.item.has_amount else '' }}
+                  was due {{ repeat.item.days | abs }} day{{ 's' if repeat.item.days | abs != 1 }} ago.
+                data:
+                  tag: "bill_{{ repeat.item.evid }}"
+                  channel: Bills
+                  color: "#d32f2f"
+                  importance: high
+                  priority: high
+                  persistent: true
+                  sticky: true
+                  ttl: 0
+                  actions:
+                    - action: "BILL_PAID_{{ repeat.item.evid }}"
+                      title: "Mark paid"
+                    - action: "BILL_SNOOZE_{{ repeat.item.evid }}@{{ repeat.item.due }}"
+                      title: "Snooze 3 days"
+                    - action: URI
+                      title: "{{ 'Open email' if repeat.item.thread else 'View bills' }}"
+                      uri: >-
+                        {{ 'https://mail.google.com/mail/u/0/#all/' ~ repeat.item.thread
+                           if repeat.item.thread else '/lovelace/0' }}
+      # Due today / tomorrow / within 3 days. 0 days -> high priority; 1-3 -> quiet.
+      - repeat:
+          for_each: "{{ due }}"
+          sequence:
+            - variables:
+                d: "{{ repeat.item.days }}"
+                hi: "{{ repeat.item.days <= 0 }}"
+            - action: notify.mobile_app_your_phone
+              data:
+                title: >-
+                  {{ 'Due today' if d == 0 else 'Due tomorrow' if d == 1 else 'Due in ' ~ d ~ ' days' }}:
+                  {{ repeat.item.biller }}
+                message: >-
+                  {{ repeat.item.biller }}{{ ' - ' ~ repeat.item.ref if repeat.item.ref else '' }}
+                  {{ '$' ~ '%.2f' | format(repeat.item.amount) if repeat.item.has_amount else '' }}
+                  due {{ repeat.item.due }}.
+                data:
+                  tag: "bill_{{ repeat.item.evid }}"
+                  channel: Bills
+                  color: "{{ '#d32f2f' if hi else '#f9a825' }}"
+                  importance: "{{ 'high' if hi else 'default' }}"
+                  priority: "{{ 'high' if hi else 'normal' }}"
+                  ttl: "{{ 0 if hi else 3600 }}"
+                  sticky: true
+                  actions:
+                    - action: "BILL_PAID_{{ repeat.item.evid }}"
+                      title: "Mark paid"
+                    - action: "BILL_SNOOZE_{{ repeat.item.evid }}@{{ repeat.item.due }}"
+                      title: "Snooze 3 days"
+                    - action: URI
+                      title: "{{ 'Open email' if repeat.item.thread else 'View bills' }}"
+                      uri: >-
+                        {{ 'https://mail.google.com/mail/u/0/#all/' ~ repeat.item.thread
+                           if repeat.item.thread else '/lovelace/0' }}
+
+  - id: bills_notification_actions
+    alias: "Bills - Handle Notification Actions"
+    description: >-
+      Catches Mark paid / Snooze 3 days from the bill notifications and POSTs to
+      the Apps Script web app (the token lives only in secrets.yaml, inside the
+      rest_command payloads). On success: clears the notification and refreshes
+      the sensor. On failure (HTTP error, timeout, or the script answering
+      ok=false): keeps the notification so the buttons can be retried, and says so.
+      Writes to the calendar via the script, never to HA state.
+    mode: parallel
+    max: 10
+    triggers:
+      # Can't filter on a prefix in event_data, so the condition does the matching.
+      - trigger: event
+        event_type: mobile_app_notification_action
+    conditions:
+      - >-
+        {{ trigger.event.data.action is defined and
+           (trigger.event.data.action.startswith('BILL_PAID_') or
+            trigger.event.data.action.startswith('BILL_SNOOZE_')) }}
+    actions:
+      # Snooze actions carry '<evid>@<due shown>' so the script snoozes from the
+      # date the notification showed: a repeat press of the same notification is
+      # a no-op. 'evid' alone is the notification tag.
+      - variables:
+          is_paid: "{{ trigger.event.data.action.startswith('BILL_PAID_') }}"
+          target: "{{ trigger.event.data.action | replace('BILL_PAID_','') | replace('BILL_SNOOZE_','') }}"
+          evid: "{{ target.split('@')[0] }}"
+      # One templated call so resp lands in the top-level scope. continue_on_error
+      # so a timeout still reaches the failure notice. days is ignored by markPaid.
+      - action: "rest_command.{{ 'bills_mark_paid' if is_paid else 'bills_snooze' }}"
+        continue_on_error: true
+        data:
+          event_id: "{{ target }}"
+          days: 3
+        response_variable: resp
+      # The script answers HTTP 200 even for unauthorised / event_not_found, so
+      # success means status 200 AND content.ok.
+      - if:
+          - condition: template
+            value_template: >-
+              {{ resp is defined and resp.status | default(0) | int == 200
+                 and resp.content is mapping and resp.content.ok | default(false) }}
+        then:
+          # Clear the notification just actioned. High priority + ttl 0 so Android
+          # delivers the clear immediately instead of batching it.
+          - action: notify.mobile_app_your_phone
+            data:
+              message: clear_notification
+              data:
+                tag: "bill_{{ evid }}"
+                priority: high
+                ttl: 0
+          # Give the Apps Script a moment to finish the patch before re-reading.
+          - delay:
+              seconds: 3
+          # HA's Google Calendar integration keeps a local copy that can lag up to
+          # ~15 min; force a sync so the refresh below reads the change.
+          - action: homeassistant.update_entity
+            target:
+              entity_id: calendar.bills
+            continue_on_error: true
+          - event: bills_refresh
+          # HA's calendar sync ignores a second update request within ~10 s, so
+          # back-to-back presses can refresh stale data. A second pass catches it.
+          - delay:
+              seconds: 15
+          - action: homeassistant.update_entity
+            target:
+              entity_id: calendar.bills
+            continue_on_error: true
+          - event: bills_refresh
+        else:
+          - action: notify.mobile_app_your_phone
+            data:
+              title: "Bill update failed"
+              message: >-
+                Couldn't update the bill
+                ({{ (resp.content.error if resp is defined and resp.content is mapping
+                     and resp.content.error is defined
+                     else (resp.status if resp is defined else 'no response')) }}).
+                The calendar is unchanged; the original notification is still there
+                to retry, or mark it in Google Calendar.
+              data:
+                channel: Bills
+                tag: bill_error
