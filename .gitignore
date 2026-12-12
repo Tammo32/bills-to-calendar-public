@@ -1,0 +1,16 @@
+# clasp (Apps Script CLI) — these hold your script ID and login token
+.clasp.json
+.clasprc.json
+
+# Local secrets and env files
+.env
+.env.*
+*.secret.*
+
+# Tooling and OS clutter
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
